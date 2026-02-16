@@ -47,60 +47,22 @@ static int is_status_notifier_service(const char *name) {
     return sscanf(name, ORIG_SERVICE_NAME_PREFIX, &pid, &counter) == 2;
 }
 
-static DBusMessage *create_modified_message(DBusMessage *original) {
-    return dbus_message_new_method_call(
-        dbus_message_get_destination(original),
-        dbus_message_get_path(original),
-        dbus_message_get_interface(original),
-        dbus_message_get_member(original)
-    );
-}
-
-static dbus_bool_t handle_register_notifier(DBusConnection *conn, DBusMessage *msg,
-                                            DBusPendingCall **pending, int timeout) {
-    DBusMessageIter iter;
-    const char *original_name = NULL;
-
-    if (dbus_message_iter_init(msg, &iter) && 
-        dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_STRING) {
-        dbus_message_iter_get_basic(&iter, &original_name);
-    }
-
-    if (!is_status_notifier_service(original_name)) {
-        return real_send_with_reply(conn, msg, pending, timeout);
-    }
-
-    char new_name[MAX_SERVICE_NAME_LEN];
-    if (!get_new_notifier_item_name(original_name, new_name, sizeof(new_name))) {
-        return real_send_with_reply(conn, msg, pending, timeout);
-    }
-    printf("[HOOK] RegisterStatusNotifierItem: %s -> %s\n", original_name, new_name);
-
-    DBusMessage *new_msg = create_modified_message(msg);
-    if (!new_msg) {
-        return real_send_with_reply(conn, msg, pending, timeout);
-    }
-
-    const char *p = new_name;
-    dbus_message_append_args(new_msg, DBUS_TYPE_STRING, &p, DBUS_TYPE_INVALID);
-    dbus_bool_t result = real_send_with_reply(conn, new_msg, pending, timeout);
-    dbus_message_unref(new_msg);
-    return result;
-}
-
-static dbus_bool_t handle_request_name(DBusConnection *conn, DBusMessage *msg,
-                                        DBusPendingCall **pending, int timeout) {
+static dbus_bool_t handle_name_replacement(DBusConnection *conn, DBusMessage *msg,
+                                           DBusPendingCall **pending, int timeout,
+                                           const char *operation_name) {
     DBusMessageIter iter;
     const char *original_name = NULL;
     dbus_uint32_t flags = 0;
+    dbus_bool_t has_flags = FALSE;
 
-    if (dbus_message_iter_init(msg, &iter) && 
+    if (dbus_message_iter_init(msg, &iter) &&
         dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_STRING) {
         dbus_message_iter_get_basic(&iter, &original_name);
 
-        if (dbus_message_iter_next(&iter) && 
+        if (dbus_message_iter_next(&iter) &&
             dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_UINT32) {
             dbus_message_iter_get_basic(&iter, &flags);
+            has_flags = TRUE;
         }
     }
 
@@ -112,18 +74,28 @@ static dbus_bool_t handle_request_name(DBusConnection *conn, DBusMessage *msg,
     if (!get_new_notifier_item_name(original_name, new_name, sizeof(new_name))) {
         return real_send_with_reply(conn, msg, pending, timeout);
     }
-    printf("[HOOK] RequestName: %s -> %s (flags: %u)\n", original_name, new_name, flags);
 
-    DBusMessage *new_msg = create_modified_message(msg);
+    DBusMessage *new_msg = dbus_message_new_method_call(
+        dbus_message_get_destination(msg),
+        dbus_message_get_path(msg),
+        dbus_message_get_interface(msg),
+        dbus_message_get_member(msg)
+    );
     if (!new_msg) {
         return real_send_with_reply(conn, msg, pending, timeout);
     }
 
     const char *p = new_name;
-    dbus_message_append_args(new_msg, 
-                             DBUS_TYPE_STRING, &p,
-                             DBUS_TYPE_UINT32, &flags,
-                             DBUS_TYPE_INVALID);
+    if (has_flags) {
+        dbus_message_append_args(new_msg, 
+                                 DBUS_TYPE_STRING, &p,
+                                 DBUS_TYPE_UINT32, &flags,
+                                 DBUS_TYPE_INVALID);
+        printf("[HOOK] %s: %s -> %s (flags: %u)\n", operation_name, original_name, new_name, flags);
+    } else {
+        dbus_message_append_args(new_msg, DBUS_TYPE_STRING, &p, DBUS_TYPE_INVALID);
+        printf("[HOOK] %s: %s -> %s\n", operation_name, original_name, new_name);
+    }
 
     dbus_bool_t result = real_send_with_reply(conn, new_msg, pending, timeout);
     dbus_message_unref(new_msg);
@@ -142,14 +114,10 @@ dbus_bool_t dbus_connection_send_with_reply(DBusConnection *conn, DBusMessage *m
         return real_send_with_reply(conn, msg, pending, timeout);
     }
 
-    if (strcmp(iface, "org.kde.StatusNotifierWatcher") == 0 &&
-        strcmp(member, "RegisterStatusNotifierItem") == 0) {
-        return handle_register_notifier(conn, msg, pending, timeout);
-    }
-
-    if (strcmp(iface, "org.freedesktop.DBus") == 0 &&
-        strcmp(member, "RequestName") == 0) {
-        return handle_request_name(conn, msg, pending, timeout);
+    if ((strcmp(iface, "org.kde.StatusNotifierWatcher") == 0 && strcmp(member, "RegisterStatusNotifierItem") == 0) ||
+        (strcmp(iface, "org.freedesktop.DBus") == 0 && strcmp(member, "RequestName") == 0) ||
+        (strcmp(iface, "org.freedesktop.DBus") == 0 && strcmp(member, "ReleaseName") == 0)) {
+        return handle_name_replacement(conn, msg, pending, timeout, member);
     }
 
     return real_send_with_reply(conn, msg, pending, timeout);
